@@ -1,6 +1,6 @@
 [package]
 name = "kbdp-rs"
-version = "0.2.0"
+version = "0.3.0"
 description = "键盘按键检测工具 — Keyboard Probe"
 edition = "2024"
 license = "MIT"
@@ -10,7 +10,7 @@ name = "kbdp-rs"
 path = "src/main.rs"
 
 [dependencies]
-gpui-kit = { version = "0.9", default-features = false }
+cpui = "0.4.3"
 log = "0.4"
 
 [build-dependencies]

@@ -2,10 +2,10 @@
 
 use std::collections::HashMap;
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
+use std::thread;
 
-use gpui_kit::{
-    Context, IntoElement, ParentElement, Render, SharedString, Styled, Window, div, px,
-};
+use cpui::{App, AppControl, Font, Painter, Rect, Sizing, Ui, Waker};
 
 use crate::hook::HookKeyEvent;
 use crate::layout::{self, KeyDef, KeyState};
@@ -21,8 +21,8 @@ const RADIUS_RATIO: f32 = 0.08;
 const FONT_RATIO: f32 = 0.23;
 /// 副标签字体比例
 const SUB_FONT_RATIO: f32 = 0.18;
-/// 外边距（像素）
 const PADDING: f32 = 12.0;
+const TOOLBAR_GAP: f32 = 8.0;
 
 /// 键盘总宽度（单位 u）：主键区 15u + 导航区 3u + 小键盘 4u
 const TOTAL_WIDTH_U: f32 = 15.0 + 3.0 + 4.0;
@@ -32,29 +32,70 @@ const TOTAL_HEIGHT_U: f32 = 6.0;
 pub struct KeyboardView {
     /// 按键 ID → 当前状态
     key_states: HashMap<u32, KeyState>,
-    /// 来自钩子线程的事件接收端
-    hook_rx: Receiver<HookKeyEvent>,
+    /// 首次更新时移交给事件转发线程
+    hook_rx: Option<Receiver<HookKeyEvent>>,
+    /// 其他线程提交、UI 线程消费的事件
+    pending_events: Arc<Mutex<Vec<HookKeyEvent>>>,
 }
 
 impl KeyboardView {
     pub fn new(hook_rx: Receiver<HookKeyEvent>) -> Self {
         Self {
             key_states: HashMap::new(),
-            hook_rx,
+            hook_rx: Some(hook_rx),
+            pending_events: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
-    /// 从 channel 接收所有待处理的按键事件，更新内部状态
+    /// 将钩子事件转发到 UI 事件队列，并唤醒 CPUI。
+    fn start_event_forwarder(&mut self, waker: Waker) {
+        let Some(hook_rx) = self.hook_rx.take() else {
+            return;
+        };
+        let pending_events = Arc::clone(&self.pending_events);
+
+        thread::spawn(move || {
+            for event in hook_rx {
+                pending_events
+                    .lock()
+                    .expect("keyboard event queue lock poisoned")
+                    .push(event);
+                waker.wake();
+            }
+        });
+    }
+
+    /// 从事件队列接收所有待处理的按键事件。
     fn poll_events(&mut self) {
-        while let Ok(event) = self.hook_rx.try_recv() {
-            let id = layout::make_key_id(event.scan_code, event.vk_code, event.is_extended);
-            let state = if event.is_pressed {
-                KeyState::Pressed
-            } else {
-                KeyState::Released
-            };
-            self.key_states.insert(id, state);
+        let events = {
+            let mut pending_events = self
+                .pending_events
+                .lock()
+                .expect("keyboard event queue lock poisoned");
+            std::mem::take(&mut *pending_events)
+        };
+
+        for event in events {
+            self.apply_event(event);
         }
+    }
+
+    fn apply_event(&mut self, event: HookKeyEvent) {
+        let id = layout::make_key_id(event.scan_code, event.vk_code, event.is_extended);
+        let state = if event.is_pressed {
+            KeyState::Pressed
+        } else {
+            KeyState::Released
+        };
+        self.key_states.insert(id, state);
+    }
+
+    fn reset(&mut self) {
+        self.pending_events
+            .lock()
+            .expect("keyboard event queue lock poisoned")
+            .clear();
+        self.key_states.clear();
     }
 
     /// 获取某个按键的当前状态
@@ -62,17 +103,33 @@ impl KeyboardView {
         self.key_states.get(&id).copied().unwrap_or(KeyState::Idle)
     }
 
-    /// 渲染单个按键为固定宽度的"单元格"。
-    /// 单元格宽 = key.width * u，高 = key.height * u，
-    /// 按键内容在单元格内缩进 gap/2 实现间距，无需 flexbox gap。
-    fn render_key(&self, key: &KeyDef, u: f32) -> impl IntoElement {
+    fn paint_centered_text(
+        painter: &mut Painter<'_>,
+        text: &str,
+        rect: Rect,
+        font_size: f32,
+        color: cpui::Color,
+    ) {
+        let font = Font::ui(font_size.max(1.0));
+        let text_width = painter.measure(font, text);
+        painter.text(
+            font,
+            (
+                rect.x + (rect.w - text_width) / 2.0,
+                rect.y + (rect.h - font_size) / 2.0,
+            ),
+            text,
+            color,
+        );
+    }
+
+    fn paint_key(&self, painter: &mut Painter<'_>, key: &KeyDef, x: f32, y: f32, u: f32) {
         let gap = u * GAP_RATIO;
         let cell_w = key.width * u;
         let cell_h = key.height * u;
 
-        // 占位符（间距）：仅占宽度，不渲染内容
         if key.id >= 0xFFFE {
-            return div().w(px(cell_w)).h(px(cell_h)).into_any_element();
+            return;
         }
 
         let state = self.state_of(key.id);
@@ -88,165 +145,188 @@ impl KeyboardView {
         let font = u * FONT_RATIO;
         let sub_font = u * SUB_FONT_RATIO;
         let half_gap = gap / 2.0;
+        let rect = Rect::new(x + half_gap, y + half_gap, key_w, key_h);
 
-        let label: SharedString = key.label.into();
+        painter.rounded(rect, radius, bg);
 
-        let mut key_el = div()
-            .w(px(key_w))
-            .h(px(key_h))
-            .bg(bg)
-            .rounded(px(radius))
-            .flex()
-            .flex_col()
-            .justify_center()
-            .items_center()
-            .overflow_hidden()
-            .text_color(fg)
-            .text_size(px(font))
-            .child(label);
-
-        // 副标签（shifted 字符的基础字符、数字键盘的导航功能）
-        if let Some(sub) = key.sub_label {
-            if !sub.is_empty() {
-                let sub_label: SharedString = sub.into();
-                key_el = key_el.child(
-                    div()
-                        .text_size(px(sub_font))
-                        .text_color(fg)
-                        .child(sub_label),
-                );
-            }
+        if let Some(sub_label) = key.sub_label.filter(|label| !label.is_empty()) {
+            let block_h = font + sub_font;
+            let block_y = rect.y + (rect.h - block_h) / 2.0;
+            Self::paint_centered_text(
+                painter,
+                key.label,
+                Rect::new(rect.x, block_y, rect.w, font),
+                font,
+                fg,
+            );
+            Self::paint_centered_text(
+                painter,
+                sub_label,
+                Rect::new(rect.x, block_y + font, rect.w, sub_font),
+                sub_font,
+                fg,
+            );
+        } else {
+            Self::paint_centered_text(painter, key.label, rect, font, fg);
         }
-
-        // 外层单元格：固定尺寸，内含 half_gap 的内边距使按键居中
-        div()
-            .w(px(cell_w))
-            .h(px(cell_h))
-            .pt(px(half_gap))
-            .pl(px(half_gap))
-            .child(key_el)
-            .into_any_element()
     }
 
-    /// 渲染一行按键（无 flexbox gap，间距内含在单元格中）
-    fn render_row(&self, keys: &[KeyDef], u: f32) -> impl IntoElement {
-        let mut row = div().flex().flex_row();
+    fn paint_row(&self, painter: &mut Painter<'_>, keys: &[KeyDef], x: f32, y: f32, u: f32) {
+        let mut key_x = x;
         for key in keys {
-            row = row.child(self.render_key(key, u));
+            self.paint_key(painter, key, key_x, y, u);
+            key_x += key.width * u;
         }
-        row
     }
 
-    /// 渲染主键区（左侧 6 行）
-    fn render_main_section(&self, u: f32) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .child(self.render_row(layout::ROW_FUNC, u))
-            .child(self.render_row(layout::ROW_NUM, u))
-            .child(self.render_row(layout::ROW_TAB, u))
-            .child(self.render_row(layout::ROW_CAPS, u))
-            .child(self.render_row(layout::ROW_SHIFT, u))
-            .child(self.render_row(layout::ROW_CTRL, u))
-    }
+    fn paint_keyboard(&self, painter: &mut Painter<'_>) {
+        let (width, height) = painter.size();
+        if width <= 0.0 || height <= 0.0 {
+            return;
+        }
 
-    /// 渲染导航区（中间区域）
-    /// PrtSc 对齐 F 键行，Ins 对齐数字行，方向键对齐 Shift/Ctrl 行
-    fn render_nav_section(&self, u: f32) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .child(self.render_row(layout::NAV_ROW0, u)) // PrtSc/ScrLk/Pause → F 键行
-            .child(self.render_row(layout::NAV_ROW1, u)) // Ins/Home/PgUp → 数字行
-            .child(self.render_row(layout::NAV_ROW2, u)) // Del/End/PgDn → Tab 行
-            .child(div().h(px(u))) // 空行 → Caps 行
-            // 方向键区：上键居中 → Shift 行
-            .child(
-                div()
-                    .w(px(3.0 * u))
-                    .flex()
-                    .flex_row()
-                    .justify_center()
-                    .child(self.render_key(&layout::NAV_ARROWS[0], u)),
-            )
-            .child(self.render_row(layout::NAV_ARROWS_BOTTOM, u)) // ←↓→ → Ctrl 行
-    }
+        painter.rect(Rect::new(0.0, 0.0, width, height), theme::window_bg());
+        painter.opaque();
 
-    /// 渲染数字键盘区（右侧）
-    fn render_numpad_section(&self, u: f32) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .child(div().h(px(u))) // 空出 F 键行，让 NumLock 对齐数字行
-            .child(self.render_row(layout::NUM_ROW0, u))
-            // 第 1-2 行：7/8/9 和 4/5/6，右侧 + 键跨两行
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(self.render_row(&layout::NUM_ROW1[..3], u))
-                            .child(self.render_row(layout::NUM_ROW2, u)),
-                    )
-                    .child(self.render_key(&layout::NUM_ROW1[3], u)),
-            )
-            // 第 3-4 行：1/2/3 和 0/.，右侧 Enter 跨两行
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(self.render_row(&layout::NUM_ROW3[..3], u))
-                            .child(self.render_row(layout::NUM_ROW4, u)),
-                    )
-                    .child(self.render_key(&layout::NUM_ROW3[3], u)),
-            )
+        let u_by_w = width / (TOTAL_WIDTH_U + 2.0 * SECTION_GAP_RATIO);
+        let u_by_h = height / TOTAL_HEIGHT_U;
+        let u = u_by_w.min(u_by_h);
+        if !u.is_finite() || u <= 0.0 {
+            return;
+        }
+
+        let section_gap = u * SECTION_GAP_RATIO;
+        let keyboard_w = (TOTAL_WIDTH_U + 2.0 * SECTION_GAP_RATIO) * u;
+        let keyboard_h = TOTAL_HEIGHT_U * u;
+        let main_x = (width - keyboard_w) / 2.0;
+        let keyboard_y = (height - keyboard_h) / 2.0;
+        let nav_x = main_x + 15.0 * u + section_gap;
+        let numpad_x = nav_x + 3.0 * u + section_gap;
+
+        let main_rows: [&[KeyDef]; 6] = [
+            layout::ROW_FUNC,
+            layout::ROW_NUM,
+            layout::ROW_TAB,
+            layout::ROW_CAPS,
+            layout::ROW_SHIFT,
+            layout::ROW_CTRL,
+        ];
+        for (row, keys) in main_rows.into_iter().enumerate() {
+            self.paint_row(painter, keys, main_x, keyboard_y + row as f32 * u, u);
+        }
+
+        self.paint_row(painter, layout::NAV_ROW0, nav_x, keyboard_y, u);
+        self.paint_row(painter, layout::NAV_ROW1, nav_x, keyboard_y + u, u);
+        self.paint_row(painter, layout::NAV_ROW2, nav_x, keyboard_y + 2.0 * u, u);
+        self.paint_key(
+            painter,
+            &layout::NAV_ARROWS[0],
+            nav_x + u,
+            keyboard_y + 4.0 * u,
+            u,
+        );
+        self.paint_row(
+            painter,
+            layout::NAV_ARROWS_BOTTOM,
+            nav_x,
+            keyboard_y + 5.0 * u,
+            u,
+        );
+
+        self.paint_row(painter, layout::NUM_ROW0, numpad_x, keyboard_y + u, u);
+        self.paint_row(
+            painter,
+            &layout::NUM_ROW1[..3],
+            numpad_x,
+            keyboard_y + 2.0 * u,
+            u,
+        );
+        self.paint_row(painter, layout::NUM_ROW2, numpad_x, keyboard_y + 3.0 * u, u);
+        self.paint_key(
+            painter,
+            &layout::NUM_ROW1[3],
+            numpad_x + 3.0 * u,
+            keyboard_y + 2.0 * u,
+            u,
+        );
+        self.paint_row(
+            painter,
+            &layout::NUM_ROW3[..3],
+            numpad_x,
+            keyboard_y + 4.0 * u,
+            u,
+        );
+        self.paint_row(painter, layout::NUM_ROW4, numpad_x, keyboard_y + 5.0 * u, u);
+        self.paint_key(
+            painter,
+            &layout::NUM_ROW3[3],
+            numpad_x + 3.0 * u,
+            keyboard_y + 4.0 * u,
+            u,
+        );
     }
 }
 
-impl Render for KeyboardView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // 每次渲染前从 channel 拉取最新事件
+impl App for KeyboardView {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.column()
+            .fill()
+            .p(PADDING)
+            .gap(TOOLBAR_GAP)
+            .bg(theme::window_bg())
+            .children(|ui| {
+                ui.row().w_fill().children(|ui| {
+                    if ui.button("重置状态").outline().clicked() {
+                        self.reset();
+                    }
+                });
+
+                ui.canvas(Sizing::FILL, Sizing::FILL)
+                    .paint(|painter| self.paint_keyboard(painter));
+            });
+    }
+
+    fn update(&mut self, app: &mut AppControl<'_>) {
+        self.start_event_forwarder(app.waker());
         self.poll_events();
 
-        // 安排下一帧继续刷新（约 60fps）
-        cx.spawn(async |entity, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(16))
-                .await;
-            let _ = entity.update(cx, |_view, cx| {
-                cx.notify();
-            });
-        })
-        .detach();
+        if app.windows().is_empty() {
+            app.quit();
+        }
+    }
+}
 
-        // 根据窗口视口大小动态计算按键单位尺寸
-        let viewport = window.viewport_size();
-        let vw: f32 = viewport.width.into();
-        let vh: f32 = viewport.height.into();
-        let section_gaps = 2.0 * SECTION_GAP_RATIO;
-        let u_by_w = (vw - PADDING * 2.0) / (TOTAL_WIDTH_U + section_gaps);
-        let u_by_h = (vh - PADDING * 2.0) / TOTAL_HEIGHT_U;
-        let u = u_by_w.min(u_by_h);
-        let section_gap = u * SECTION_GAP_RATIO;
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
 
-        div()
-            .flex()
-            .flex_row()
-            .bg(theme::window_bg())
-            .size_full()
-            .p(px(PADDING))
-            .gap(px(section_gap))
-            .justify_center()
-            .items_center()
-            .child(self.render_main_section(u))
-            .child(self.render_nav_section(u))
-            .child(self.render_numpad_section(u))
+    use super::*;
+
+    #[test]
+    fn reset_clears_recorded_and_pending_key_states() {
+        let (_sender, receiver) = mpsc::channel();
+        let mut view = KeyboardView::new(receiver);
+        let event = HookKeyEvent {
+            scan_code: 0x1E,
+            vk_code: 0x41,
+            is_pressed: true,
+            is_extended: false,
+        };
+        view.apply_event(event);
+        view.pending_events
+            .lock()
+            .expect("keyboard event queue lock poisoned")
+            .push(event);
+
+        view.reset();
+
+        assert_eq!(view.state_of(0x1E), KeyState::Idle);
+        assert!(view.key_states.is_empty());
+        assert!(
+            view.pending_events
+                .lock()
+                .expect("keyboard event queue lock poisoned")
+                .is_empty()
+        );
     }
 }

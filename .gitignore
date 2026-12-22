@@ -1,0 +1,12 @@
+# Rust build artifacts
+/target/
+
+# rustfmt backups
+**/*.rs.bk
+
+# Windows debugger output
+*.pdb
+
+# Local editor and operating system files
+.DS_Store
+Thumbs.db
